@@ -25,6 +25,7 @@
   .pin.over  { background: #c62828; }
   .pin.under { background: #2e7d32; }
   .pin.mixed { background: #ef6c00; }
+  .pin.approx { border-style: dashed; }
   .popup h3 { margin: 0 0 4px; font-size: 15px; }
   .popup p { margin: 2px 0; }
   .popup .note { font-style: italic; color: #555; }
@@ -42,7 +43,7 @@
   <span><span class="dot" style="background:#c62828"></span>Over 6ft</span>
   <span><span class="dot" style="background:#2e7d32"></span>Under 6ft</span>
   <span><span class="dot" style="background:#ef6c00"></span>Mixed / several trees</span>
-  <span>The number on a pin is how many trees.</span>
+  <span>Number = trees. Dashed edge = approximate position.</span>
 </div>
 <details id="unmapped" hidden>
   <summary id="unmappedSummary"></summary>
@@ -55,6 +56,9 @@
 /* ============ SETTINGS ============ */
 // Published CSV link of your Google Sheet (File > Share > Publish to web > CSV)
 var CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vQfRek8T4mz6peUEDMizivWnSfSGGnZwjFRsfLPiOjwa0feOLqz2_auhdyIsKeuA8NI5-aeOp-6p-Cp/pub?gid=1801455640&single=true&output=csv";
+// Optional but recommended: paste your Google Apps Script web app URL here (ends in /exec).
+// When this is filled in, the page uses it instead of the published CSV above.
+var APPS_SCRIPT_URL = "";
 // Orders with these statuses are not shown (lower case)
 var EXCLUDE_STATUS = ["pending payment", "cancelled", "refunded", "failed", "trash", "draft"];
 // How often to re-read the sheet (minutes)
@@ -68,7 +72,7 @@ L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_M
   maxZoom: 19,
   attribution: "Tiles &copy; Esri &mdash; Source: Esri, HERE, Garmin, OpenStreetMap contributors"
 }).addTo(map);
-var cluster = L.markerClusterGroup({ maxClusterRadius: 35, spiderfyOnMaxZoom: true, showCoverageOnHover: false });
+var cluster = L.markerClusterGroup({ maxClusterRadius: 30, disableClusteringAtZoom: 17, showCoverageOnHover: false });
 map.addLayer(cluster);
 var firstLoad = true;
 
@@ -185,7 +189,7 @@ function pinIcon(o) {
   var cls = (o.over && !o.under && !o.other) ? "over" : (o.under && !o.over && !o.other) ? "under" : "mixed";
   return L.divIcon({
     className: "",
-    html: '<div class="pin ' + cls + '">' + (total || "•") + "</div>",
+    html: '<div class="pin ' + cls + (o._exact ? "" : " approx") + '">' + (total || "•") + "</div>",
     iconSize: [26, 26], iconAnchor: [13, 13], popupAnchor: [0, -13]
   });
 }
@@ -204,59 +208,179 @@ function popupHtml(o) {
     "<p>" + esc(o.addr) + (o.addr ? "<br>" : "") + esc(o.postcode) + "</p>" +
     (treeText(o) ? "<p>🎄 " + esc(treeText(o)) + "</p>" : "") +
     (o.note ? '<p class="note">“' + esc(o.note) + "”</p>" : "") +
+    (o._exact ? "" : '<p class="note">Approximate position (within the postcode area)</p>') +
     '<p><a href="https://www.google.com/maps/dir/?api=1&destination=' + dest + '" target="_blank" rel="noopener">Directions</a>' +
     " &middot; Order #" + esc(o.id) + "</p></div>";
 }
 
+/* ---- Read rows from the Google Apps Script (works from anywhere; needs no CORS) ---- */
+function loadFromScript() {
+  return new Promise(function (resolve, reject) {
+    var cbName = "treeCb" + Date.now();
+    var s = document.createElement("script");
+    var timer = setTimeout(function () { cleanup(); reject(new Error("The Apps Script did not respond. Check its URL and that access is set to Anyone.")); }, 20000);
+    function cleanup() { clearTimeout(timer); delete window[cbName]; if (s.parentNode) s.parentNode.removeChild(s); }
+    window[cbName] = function (data) { cleanup(); if (!data || !data.length) reject(new Error("The Apps Script returned no rows.")); else resolve(data); };
+    s.onerror = function () { cleanup(); reject(new Error("Could not load the Apps Script URL.")); };
+    s.src = APPS_SCRIPT_URL + (APPS_SCRIPT_URL.indexOf("?") > -1 ? "&" : "?") + "callback=" + cbName + "&t=" + Date.now();
+    document.head.appendChild(s);
+  });
+}
+
+/* ---- House-level positions (OpenStreetMap Nominatim), remembered in the browser ---- */
+var HOUSE_KEY = "houseCacheV1";
+function loadHouseCache() { try { return JSON.parse(localStorage.getItem(HOUSE_KEY) || "{}"); } catch (e) { return {}; } }
+function saveHouseCache(c) { try { localStorage.setItem(HOUSE_KEY, JSON.stringify(c)); } catch (e) {} }
+var houseCache = loadHouseCache();
+var statsEl = document.getElementById("stats");
+var statusBase = "", refineNote = "", current = { orders: [], coords: {} }, runId = 0, popupOpen = false;
+map.on("popupopen", function () { popupOpen = true; });
+map.on("popupclose", function () { popupOpen = false; });
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+function showStatus() { statsEl.textContent = statusBase + refineNote; }
+
+// "28 White House Drive" out of things like "Squirrel Lodge, 28 White House Drive, York"
+function houseQuery(o) {
+  var parts = String(o.addr || "").split(",").map(function (p) { return p.trim(); }).filter(Boolean);
+  for (var i = 0; i < parts.length; i++) {
+    if (/^\d+[A-Za-z]?\s+[A-Za-z]/.test(parts[i])) return parts[i].replace(/\s+York$/i, "");
+  }
+  return "";
+}
+function houseKey(o) { var q = houseQuery(o); return q && o.postcode ? o.postcode + "|" + q.toLowerCase() : ""; }
+function houseNumber(o) { var m = houseQuery(o).match(/^\d+/); return m ? parseInt(m[0], 10) : 9999; }
+function metres(a, b) {
+  var R = 6371000, toR = Math.PI / 180;
+  var dLat = (b[0] - a[0]) * toR, dLon = (b[1] - a[1]) * toR;
+  var x = Math.sin(dLat / 2) * Math.sin(dLat / 2) + Math.cos(a[0] * toR) * Math.cos(b[0] * toR) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+function offsetPos(p, dx, dy) { return [p[0] + dy / 111320, p[1] + dx / (111320 * Math.cos(p[0] * Math.PI / 180))]; }
+
+function render(fit) {
+  cluster.clearLayers();
+  var unmapped = [], bounds = [], trees = 0, mapped = 0, exact = 0, groups = {};
+
+  current.orders.forEach(function (o) {
+    o._pos = null; o._exact = false;
+    var pc = o.postcode ? current.coords[o.postcode] : null;
+    if (!pc) { unmapped.push(o); return; }
+    o._pc = pc;
+    var hk = houseKey(o), h = hk ? houseCache[hk] : null;
+    if (Array.isArray(h)) { o._pos = h; o._exact = true; }
+    else { (groups[o.postcode] = groups[o.postcode] || []).push(o); }
+  });
+
+  // Orders we couldn't place exactly: spread them around the postcode centre in house-number order
+  Object.keys(groups).forEach(function (pc) {
+    var g = groups[pc].sort(function (a, b) { return houseNumber(a) - houseNumber(b); });
+    var n = g.length, r = Math.min(8 + n * 2, 40);
+    g.forEach(function (o, i) {
+      if (n === 1) { o._pos = o._pc; return; }
+      var ang = 2 * Math.PI * i / n;
+      o._pos = offsetPos(o._pc, r * Math.cos(ang), r * Math.sin(ang));
+    });
+  });
+
+  // Nudge apart any pins that would sit exactly on top of each other
+  var seen = {};
+  current.orders.forEach(function (o) {
+    if (!o._pos) return;
+    var k = o._pos[0].toFixed(5) + "," + o._pos[1].toFixed(5);
+    var c = seen[k] = (seen[k] || 0) + 1;
+    if (c > 1) o._pos = offsetPos(o._pos, 4 * c * Math.cos(c * 1.7), 4 * c * Math.sin(c * 1.7));
+  });
+
+  current.orders.forEach(function (o) {
+    if (!o._pos) return;
+    trees += o.over + o.under + o.other; mapped++; if (o._exact) exact++;
+    cluster.addLayer(L.marker(o._pos, { icon: pinIcon(o), title: o.name }).bindPopup(popupHtml(o)));
+    bounds.push(o._pos);
+  });
+
+  if (fit && bounds.length) map.fitBounds(bounds, { padding: [30, 30], maxZoom: 17 });
+
+  statusBase = mapped + " addresses on map (" + exact + " exact) · " + trees + " trees · updated " +
+    new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  showStatus();
+
+  var box = document.getElementById("unmapped");
+  if (unmapped.length) {
+    box.hidden = false;
+    document.getElementById("unmappedSummary").textContent =
+      unmapped.length + " order" + (unmapped.length === 1 ? "" : "s") + " not on the map (no usable postcode)";
+    document.getElementById("unmappedList").innerHTML = unmapped.map(function (o) {
+      return "<li>#" + esc(o.id) + " " + esc(o.name) + (o.addr ? " – " + esc(o.addr) : "") +
+        (treeText(o) ? " (" + esc(treeText(o)) + ")" : "") + "</li>";
+    }).join("");
+  } else {
+    box.hidden = true;
+  }
+  setTimeout(function () { map.invalidateSize(); }, 50);
+}
+
+// Look up exact house positions one at a time (the free service allows 1 request per second).
+async function refine(id) {
+  var todo = [], seenK = {};
+  current.orders.forEach(function (o) {
+    var hk = houseKey(o);
+    if (!hk || !current.coords[o.postcode] || (hk in houseCache) || seenK[hk]) return;
+    seenK[hk] = 1; todo.push(o);
+  });
+  var since = 0, paused = false;
+  for (var i = 0; i < todo.length; i++) {
+    if (id !== runId) return;
+    refineNote = " · finding exact positions " + (i + 1) + "/" + todo.length; showStatus();
+    var o = todo[i], hk = houseKey(o), pc = current.coords[o.postcode];
+    try {
+      var url = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&addressdetails=1&countrycodes=gb&q=" +
+        encodeURIComponent(houseQuery(o) + ", " + o.postcode);
+      var res = await fetch(url);
+      if (!res.ok) { paused = true; break; }
+      var data = await res.json(), pos = 0;
+      if (data.length && data[0].address && data[0].address.house_number) {
+        var p = [parseFloat(data[0].lat), parseFloat(data[0].lon)];
+        if (metres(p, pc) <= 350) pos = p;   // ignore matches that are nowhere near the postcode
+      }
+      houseCache[hk] = pos; saveHouseCache(houseCache); since++;
+    } catch (e) { paused = true; break; }
+    if (since >= 8) { since = 0; if (!popupOpen) render(false); }
+    await sleep(1100);
+  }
+  if (id !== runId) return;
+  refineNote = paused ? " · exact-position lookup paused, will retry on refresh" : "";
+  showStatus();
+  if (!popupOpen) render(false);
+}
+
 async function load() {
-  var stats = document.getElementById("stats");
-  stats.textContent = "Loading…";
+  statsEl.textContent = "Loading…";
+  var step = "starting";
   try {
-    var step = "reading the Google Sheet";
-    var res = await fetch(CSV_URL, { cache: "no-store" });
-    if (!res.ok) throw new Error("Could not read the sheet (" + res.status + ")");
-    var orders = buildOrders(parseCSV(await res.text()));
+    step = "reading the Google Sheet";
+    var rows;
+    if (APPS_SCRIPT_URL) {
+      rows = await loadFromScript();
+    } else {
+      var res = await fetch(CSV_URL, { cache: "no-store" });
+      if (!res.ok) throw new Error("Could not read the sheet (" + res.status + ")");
+      rows = parseCSV(await res.text());
+    }
+    var orders = buildOrders(rows);
 
     step = "looking up postcodes (postcodes.io)";
     var pcs = [];
     orders.forEach(function (o) { if (o.postcode && pcs.indexOf(o.postcode) === -1) pcs.push(o.postcode); });
     var coords = await geocode(pcs);
 
-    cluster.clearLayers();
-    var unmapped = [], bounds = [], trees = 0, mapped = 0;
-    orders.forEach(function (o) {
-      var total = o.over + o.under + o.other;
-      var pos = o.postcode ? coords[o.postcode] : null;
-      if (!pos) {
-        unmapped.push(o);
-        return;
-      }
-      trees += total; mapped++;
-      cluster.addLayer(L.marker(pos, { icon: pinIcon(o), title: o.name }).bindPopup(popupHtml(o)));
-      bounds.push(pos);
-    });
-
-    if (bounds.length && firstLoad) { map.fitBounds(bounds, { padding: [30, 30], maxZoom: 17 }); }
+    current = { orders: orders, coords: coords };
+    var id = ++runId;
+    refineNote = "";
+    render(firstLoad);
     firstLoad = false;
-
-    stats.textContent = mapped + " addresses on map · " + trees + " trees · updated " +
-      new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-
-    var box = document.getElementById("unmapped");
-    if (unmapped.length) {
-      box.hidden = false;
-      document.getElementById("unmappedSummary").textContent =
-        unmapped.length + " order" + (unmapped.length === 1 ? "" : "s") + " not on the map (no usable postcode)";
-      document.getElementById("unmappedList").innerHTML = unmapped.map(function (o) {
-        return "<li>#" + esc(o.id) + " " + esc(o.name) + (o.addr ? " – " + esc(o.addr) : "") +
-          (treeText(o) ? " (" + esc(treeText(o)) + ")" : "") + "</li>";
-      }).join("");
-    } else {
-      box.hidden = true;
-    }
-    setTimeout(function () { map.invalidateSize(); }, 50);
+    refine(id);
   } catch (err) {
-    stats.textContent = "Problem " + (step ? "while " + step : "loading data") + ": " + err.message;
+    statsEl.textContent = "Problem " + (step ? "while " + step : "loading data") + ": " + err.message;
   }
 }
 
