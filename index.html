@@ -20,12 +20,9 @@
   #unmapped { background: #fff8e1; border-top: 1px solid #e0c97a; font-size: 13px; }
   #unmapped summary { padding: 8px 12px; cursor: pointer; font-weight: 600; }
   #unmapped ul { margin: 0; padding: 0 12px 10px 30px; max-height: 28vh; overflow-y: auto; }
-  .pin { width: 26px; height: 26px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5);
-         color: #fff; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; }
-  .pin.over  { background: #c62828; }
-  .pin.under { background: #2e7d32; }
-  .pin.mixed { background: #ef6c00; }
-  .pin.approx { border-style: dashed; }
+  .tree-icon { filter: drop-shadow(0 1px 2px rgba(0,0,0,.55)); }
+  .tree-icon.approx { opacity: .65; }
+  .legend-tree { width: 17px; height: 18px; vertical-align: -4px; margin-right: 3px; }
   .popup h3 { margin: 0 0 4px; font-size: 15px; }
   .popup p { margin: 2px 0; }
   .popup .note { font-style: italic; color: #555; }
@@ -40,10 +37,10 @@
 </div>
 <div id="map"></div>
 <div id="legend">
-  <span><span class="dot" style="background:#c62828"></span>Over 6ft</span>
-  <span><span class="dot" style="background:#2e7d32"></span>Under 6ft</span>
-  <span><span class="dot" style="background:#ef6c00"></span>Mixed / several trees</span>
-  <span>Number = trees. Dashed edge = approximate position.</span>
+  <span><svg class="legend-tree" viewBox="0 0 34 36"><polygon points="15,15 27,29 3,29" fill="#c62828" stroke="#fff" stroke-width="1.2"/><polygon points="15,8 25,21 5,21" fill="#c62828" stroke="#fff" stroke-width="1.2"/><polygon points="15,2 23,13 7,13" fill="#c62828" stroke="#fff" stroke-width="1.2"/><rect x="12.5" y="29" width="5" height="6" fill="#6d4c41"/></svg>Over 6ft</span>
+  <span><svg class="legend-tree" viewBox="0 0 34 36"><polygon points="15,15 27,29 3,29" fill="#2e7d32" stroke="#fff" stroke-width="1.2"/><polygon points="15,8 25,21 5,21" fill="#2e7d32" stroke="#fff" stroke-width="1.2"/><polygon points="15,2 23,13 7,13" fill="#2e7d32" stroke="#fff" stroke-width="1.2"/><rect x="12.5" y="29" width="5" height="6" fill="#6d4c41"/></svg>Under 6ft</span>
+  <span><svg class="legend-tree" viewBox="0 0 34 36"><polygon points="15,15 27,29 3,29" fill="#ef6c00" stroke="#fff" stroke-width="1.2"/><polygon points="15,8 25,21 5,21" fill="#ef6c00" stroke="#fff" stroke-width="1.2"/><polygon points="15,2 23,13 7,13" fill="#ef6c00" stroke="#fff" stroke-width="1.2"/><rect x="12.5" y="29" width="5" height="6" fill="#6d4c41"/></svg>Mixed / several trees</span>
+  <span>Number = trees. Faded = approximate position.</span>
 </div>
 <details id="unmapped" hidden>
   <summary id="unmappedSummary"></summary>
@@ -186,12 +183,16 @@ async function geocode(postcodes) {
 
 function pinIcon(o) {
   var total = o.over + o.under + o.other;
-  var cls = (o.over && !o.under && !o.other) ? "over" : (o.under && !o.over && !o.other) ? "under" : "mixed";
-  return L.divIcon({
-    className: "",
-    html: '<div class="pin ' + cls + (o._exact ? "" : " approx") + '">' + (total || "•") + "</div>",
-    iconSize: [26, 26], iconAnchor: [13, 13], popupAnchor: [0, -13]
-  });
+  var colour = (o.over && !o.under && !o.other) ? "#c62828" : (o.under && !o.over && !o.other) ? "#2e7d32" : "#ef6c00";
+  var svg = '<svg class="tree-icon' + (o._exact ? "" : " approx") + '" width="34" height="36" viewBox="0 0 34 36" xmlns="http://www.w3.org/2000/svg">' +
+    '<polygon points="15,15 27,29 3,29" fill="' + colour + '" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>' +
+    '<polygon points="15,8 25,21 5,21" fill="' + colour + '" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>' +
+    '<polygon points="15,2 23,13 7,13" fill="' + colour + '" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>' +
+    '<rect x="12.5" y="29" width="5" height="6" fill="#6d4c41"/>' +
+    '<circle cx="15" cy="2.5" r="2.2" fill="#ffd54f" stroke="#fff" stroke-width=".8"/>' +
+    '<circle cx="27" cy="8" r="7" fill="#fff" stroke="' + colour + '" stroke-width="1.5"/>' +
+    '<text x="27" y="11.6" text-anchor="middle" font-family="system-ui,Arial,sans-serif" font-size="10" font-weight="700" fill="#222">' + (total || "•") + "</text></svg>";
+  return L.divIcon({ className: "", html: svg, iconSize: [34, 36], iconAnchor: [15, 34], popupAnchor: [0, -30] });
 }
 
 function treeText(o) {
