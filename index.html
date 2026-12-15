@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Christmas Tree Collections</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.Default.min.css">
+<style>
+  html, body { height: 100%; margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { display: flex; flex-direction: column; background: #fff; color: #222; }
+  #bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 8px 12px; background: #1b5e20; color: #fff; font-size: 14px; }
+  #bar strong { font-size: 16px; }
+  #stats { flex: 1; min-width: 160px; }
+  #bar button { background: #fff; color: #1b5e20; border: 0; border-radius: 4px; padding: 6px 12px; font-size: 14px; cursor: pointer; }
+  #map { flex: 1; min-height: 0; }
+  #legend { display: flex; gap: 14px; flex-wrap: wrap; padding: 6px 12px; font-size: 13px; background: #f3f3f3; border-top: 1px solid #ddd; }
+  .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 4px; vertical-align: -1px; border: 1px solid #fff; box-shadow: 0 0 0 1px #888; }
+  #unmapped { background: #fff8e1; border-top: 1px solid #e0c97a; font-size: 13px; }
+  #unmapped summary { padding: 8px 12px; cursor: pointer; font-weight: 600; }
+  #unmapped ul { margin: 0; padding: 0 12px 10px 30px; max-height: 28vh; overflow-y: auto; }
+  .pin { width: 26px; height: 26px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5);
+         color: #fff; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; }
+  .pin.over  { background: #c62828; }
+  .pin.under { background: #2e7d32; }
+  .pin.mixed { background: #ef6c00; }
+  .popup h3 { margin: 0 0 4px; font-size: 15px; }
+  .popup p { margin: 2px 0; }
+  .popup .note { font-style: italic; color: #555; }
+  .popup a { color: #1565c0; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <strong>🎄 Tree collections</strong>
+  <span id="stats">Loading…</span>
+  <button id="refresh" type="button">Refresh</button>
+</div>
+<div id="map"></div>
+<div id="legend">
+  <span><span class="dot" style="background:#c62828"></span>Over 6ft</span>
+  <span><span class="dot" style="background:#2e7d32"></span>Under 6ft</span>
+  <span><span class="dot" style="background:#ef6c00"></span>Mixed / several trees</span>
+  <span>The number on a pin is how many trees.</span>
+</div>
+<details id="unmapped" hidden>
+  <summary id="unmappedSummary"></summary>
+  <ul id="unmappedList"></ul>
+</details>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/leaflet.markercluster.min.js"></script>
+<script>
+/* ============ SETTINGS ============ */
+// Published CSV link of your Google Sheet (File > Share > Publish to web > CSV)
+var CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vQfRek8T4mz6peUEDMizivWnSfSGGnZwjFRsfLPiOjwa0feOLqz2_auhdyIsKeuA8NI5-aeOp-6p-Cp/pub?gid=1801455640&single=true&output=csv";
+// Orders with these statuses are not shown (lower case)
+var EXCLUDE_STATUS = ["pending payment", "cancelled", "refunded", "failed", "trash", "draft"];
+// How often to re-read the sheet (minutes)
+var REFRESH_MINUTES = 5;
+// Where the map starts before pins load (Dringhouses, York)
+var START_VIEW = [53.944, -1.116];
+/* ================================== */
+
+var map = L.map("map").setView(START_VIEW, 14);
+L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", {
+  maxZoom: 19,
+  attribution: "Tiles &copy; Esri &mdash; Source: Esri, HERE, Garmin, OpenStreetMap contributors"
+}).addTo(map);
+var cluster = L.markerClusterGroup({ maxClusterRadius: 35, spiderfyOnMaxZoom: true, showCoverageOnHover: false });
+map.addLayer(cluster);
+var firstLoad = true;
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
+}
+
+/* ---- CSV parser (handles quotes, commas and line breaks inside cells) ---- */
+function parseCSV(text) {
+  var rows = [], row = [], cell = "", inQ = false, i, c;
+  for (i = 0; i < text.length; i++) {
+    c = text[i];
+    if (inQ) {
+      if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else { inQ = false; } }
+      else cell += c;
+    } else if (c === '"') inQ = true;
+    else if (c === ",") { row.push(cell); cell = ""; }
+    else if (c === "\n" || c === "\r") {
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      row.push(cell); cell = ""; rows.push(row); row = [];
+    } else cell += c;
+  }
+  if (cell !== "" || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+function cleanText(s) {
+  return String(s || "").replace(/&amp;/g, "&").replace(/\s+/g, " ").replace(/^[,\s]+|[,\s]+$/g, "");
+}
+
+function normPostcode(raw) {
+  var p = String(raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (p.length < 5) return "";
+  p = p.slice(0, -3) + " " + p.slice(-3);
+  return /^[A-Z]{1,2}\d[A-Z\d]? \d[A-Z]{2}$/.test(p) ? p : "";
+}
+
+/* ---- Turn sheet rows into one record per order ---- */
+function buildOrders(rows) {
+  var head = rows[0].map(function (h) { return h.trim().toLowerCase(); });
+  function idx(startsWith) {
+    for (var i = 0; i < head.length; i++) if (head[i].indexOf(startsWith) === 0) return i;
+    return -1;
+  }
+  var C = {
+    id: idx("order number"), status: idx("order status"), note: idx("customer note"),
+    bFirst: idx("first name (billing)"), bLast: idx("last name (billing)"),
+    bAddr: idx("address 1&2 (billing)"), bPost: idx("postcode (billing)"),
+    sFirst: idx("first name (shipping)"), sLast: idx("last name (shipping)"),
+    sAddr: idx("address 1&2 (shipping)"), sPost: idx("postcode (shipping)"),
+    sku: idx("sku"), item: idx("item name"), qty: idx("quantity")
+  };
+  if (C.id < 0 || C.bPost < 0) throw new Error("Could not find the expected columns in the sheet.");
+  function g(r, i) { return i >= 0 && r[i] != null ? r[i] : ""; }
+
+  var orders = {}, order = [];
+  rows.slice(1).forEach(function (r) {
+    var id = g(r, C.id).trim();
+    if (!id) return;
+    var o = orders[id];
+    if (!o) {
+      o = orders[id] = { id: id, status: "", name: "", addr: "", postcode: "", note: "", over: 0, under: 0, other: 0 };
+      order.push(o);
+    }
+    o.status = o.status || g(r, C.status).trim();
+    o.note = o.note || cleanText(g(r, C.note));
+    var name = cleanText(g(r, C.bFirst) + " " + g(r, C.bLast)) || cleanText(g(r, C.sFirst) + " " + g(r, C.sLast));
+    o.name = o.name || name;
+    o.addr = o.addr || cleanText(g(r, C.bAddr)) || cleanText(g(r, C.sAddr));
+    o.postcode = o.postcode || normPostcode(g(r, C.bPost)) || normPostcode(g(r, C.sPost));
+    var item = (g(r, C.item) + " " + g(r, C.sku)).toLowerCase();
+    if (item.indexOf("tree") > -1) {
+      var q = parseInt(g(r, C.qty), 10);
+      if (isNaN(q)) q = 1;
+      q = Math.max(q, 0);
+      if (/over/.test(item)) o.over += q;
+      else if (/under/.test(item)) o.under += q;
+      else o.other += q;
+    }
+  });
+  return order.filter(function (o) { return EXCLUDE_STATUS.indexOf(o.status.toLowerCase()) === -1; });
+}
+
+/* ---- Postcode -> map position (free postcodes.io service, remembered in the browser) ---- */
+function loadCache() { try { return JSON.parse(localStorage.getItem("pcCacheV1") || "{}"); } catch (e) { return {}; } }
+function saveCache(c) { try { localStorage.setItem("pcCacheV1", JSON.stringify(c)); } catch (e) {} }
+
+async function geocode(postcodes) {
+  var cache = loadCache();
+  var todo = postcodes.filter(function (p) { return !(p in cache); });
+  for (var i = 0; i < todo.length; i += 100) {
+    var chunk = todo.slice(i, i + 100);
+    var res = await fetch("https://api.postcodes.io/postcodes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ postcodes: chunk })
+    });
+    if (!res.ok) throw new Error("Postcode lookup failed (" + res.status + ")");
+    var data = await res.json();
+    data.result.forEach(function (item) {
+      cache[item.query.toUpperCase()] = item.result ? [item.result.latitude, item.result.longitude] : null;
+    });
+  }
+  // postcodes.io echoes the query as sent; make sure every requested key exists
+  todo.forEach(function (p) { if (!(p in cache)) cache[p] = null; });
+  saveCache(cache);
+  return cache;
+}
+
+function pinIcon(o) {
+  var total = o.over + o.under + o.other;
+  var cls = (o.over && !o.under && !o.other) ? "over" : (o.under && !o.over && !o.other) ? "under" : "mixed";
+  return L.divIcon({
+    className: "",
+    html: '<div class="pin ' + cls + '">' + (total || "•") + "</div>",
+    iconSize: [26, 26], iconAnchor: [13, 13], popupAnchor: [0, -13]
+  });
+}
+
+function treeText(o) {
+  var parts = [];
+  if (o.over) parts.push(o.over + " × over 6ft");
+  if (o.under) parts.push(o.under + " × under 6ft");
+  if (o.other) parts.push(o.other + " × tree");
+  return parts.join(", ");
+}
+
+function popupHtml(o) {
+  var dest = encodeURIComponent((o.addr ? o.addr + ", " : "") + o.postcode);
+  return '<div class="popup"><h3>' + esc(o.name || "Unknown name") + "</h3>" +
+    "<p>" + esc(o.addr) + (o.addr ? "<br>" : "") + esc(o.postcode) + "</p>" +
+    (treeText(o) ? "<p>🎄 " + esc(treeText(o)) + "</p>" : "") +
+    (o.note ? '<p class="note">“' + esc(o.note) + "”</p>" : "") +
+    '<p><a href="https://www.google.com/maps/dir/?api=1&destination=' + dest + '" target="_blank" rel="noopener">Directions</a>' +
+    " &middot; Order #" + esc(o.id) + "</p></div>";
+}
+
+async function load() {
+  var stats = document.getElementById("stats");
+  stats.textContent = "Loading…";
+  try {
+    var step = "reading the Google Sheet";
+    var res = await fetch(CSV_URL, { cache: "no-store" });
+    if (!res.ok) throw new Error("Could not read the sheet (" + res.status + ")");
+    var orders = buildOrders(parseCSV(await res.text()));
+
+    step = "looking up postcodes (postcodes.io)";
+    var pcs = [];
+    orders.forEach(function (o) { if (o.postcode && pcs.indexOf(o.postcode) === -1) pcs.push(o.postcode); });
+    var coords = await geocode(pcs);
+
+    cluster.clearLayers();
+    var unmapped = [], bounds = [], trees = 0, mapped = 0;
+    orders.forEach(function (o) {
+      var total = o.over + o.under + o.other;
+      var pos = o.postcode ? coords[o.postcode] : null;
+      if (!pos) {
+        unmapped.push(o);
+        return;
+      }
+      trees += total; mapped++;
+      cluster.addLayer(L.marker(pos, { icon: pinIcon(o), title: o.name }).bindPopup(popupHtml(o)));
+      bounds.push(pos);
+    });
+
+    if (bounds.length && firstLoad) { map.fitBounds(bounds, { padding: [30, 30], maxZoom: 17 }); }
+    firstLoad = false;
+
+    stats.textContent = mapped + " addresses on map · " + trees + " trees · updated " +
+      new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+
+    var box = document.getElementById("unmapped");
+    if (unmapped.length) {
+      box.hidden = false;
+      document.getElementById("unmappedSummary").textContent =
+        unmapped.length + " order" + (unmapped.length === 1 ? "" : "s") + " not on the map (no usable postcode)";
+      document.getElementById("unmappedList").innerHTML = unmapped.map(function (o) {
+        return "<li>#" + esc(o.id) + " " + esc(o.name) + (o.addr ? " – " + esc(o.addr) : "") +
+          (treeText(o) ? " (" + esc(treeText(o)) + ")" : "") + "</li>";
+      }).join("");
+    } else {
+      box.hidden = true;
+    }
+    setTimeout(function () { map.invalidateSize(); }, 50);
+  } catch (err) {
+    stats.textContent = "Problem " + (step ? "while " + step : "loading data") + ": " + err.message;
+  }
+}
+
+document.getElementById("refresh").addEventListener("click", load);
+document.getElementById("unmapped").addEventListener("toggle", function () { map.invalidateSize(); });
+load();
+setInterval(load, REFRESH_MINUTES * 60 * 1000);
+</script>
+</body>
+</html>
