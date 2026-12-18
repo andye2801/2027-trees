@@ -22,7 +22,8 @@
   #unmapped summary { padding: 8px 12px; cursor: pointer; font-weight: 600; }
   #unmapped ul { margin: 0; padding: 0 12px 10px 30px; max-height: 28vh; overflow-y: auto; }
   .tree-icon { filter: drop-shadow(0 1px 2px rgba(0,0,0,.55)); }
-  .tree-icon.approx { opacity: .65; }
+  .tree-icon.est { opacity: .85; }
+  .tree-icon.approx { opacity: .6; }
   .legend-tree { width: 17px; height: 18px; vertical-align: -4px; margin-right: 3px; }
   .popup h3 { margin: 0 0 4px; font-size: 15px; }
   .popup p { margin: 2px 0; }
@@ -36,6 +37,7 @@
   <span id="stats">Loading…</span>
   <button id="locate" type="button">📍 My location</button>
   <button id="stopLocate" type="button" hidden>Stop</button>
+  <button id="retry" type="button">Retry addresses</button>
   <button id="refresh" type="button">Refresh</button>
 </div>
 <div id="map"></div>
@@ -43,7 +45,7 @@
   <span><svg class="legend-tree" viewBox="0 0 34 36"><polygon points="15,15 27,29 3,29" fill="#c62828" stroke="#fff" stroke-width="1.2"/><polygon points="15,8 25,21 5,21" fill="#c62828" stroke="#fff" stroke-width="1.2"/><polygon points="15,2 23,13 7,13" fill="#c62828" stroke="#fff" stroke-width="1.2"/><rect x="12.5" y="29" width="5" height="6" fill="#6d4c41"/></svg>Over 6ft</span>
   <span><svg class="legend-tree" viewBox="0 0 34 36"><polygon points="15,15 27,29 3,29" fill="#2e7d32" stroke="#fff" stroke-width="1.2"/><polygon points="15,8 25,21 5,21" fill="#2e7d32" stroke="#fff" stroke-width="1.2"/><polygon points="15,2 23,13 7,13" fill="#2e7d32" stroke="#fff" stroke-width="1.2"/><rect x="12.5" y="29" width="5" height="6" fill="#6d4c41"/></svg>Under 6ft</span>
   <span><svg class="legend-tree" viewBox="0 0 34 36"><polygon points="15,15 27,29 3,29" fill="#ef6c00" stroke="#fff" stroke-width="1.2"/><polygon points="15,8 25,21 5,21" fill="#ef6c00" stroke="#fff" stroke-width="1.2"/><polygon points="15,2 23,13 7,13" fill="#ef6c00" stroke="#fff" stroke-width="1.2"/><rect x="12.5" y="29" width="5" height="6" fill="#6d4c41"/></svg>Mixed / several trees</span>
-  <span>Number = trees. Faded = approximate position.</span>
+  <span>Number = trees. Slightly faded = estimated; very faded = postcode area only.</span>
 </div>
 <details id="unmapped" hidden>
   <summary id="unmappedSummary"></summary>
@@ -59,6 +61,8 @@ var CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vQfRek8T4mz6peUED
 // Optional but recommended: paste your Google Apps Script web app URL here (ends in /exec).
 // When this is filled in, the page uses it instead of the published CSV above.
 var APPS_SCRIPT_URL = "";
+// Town used when searching for addresses
+var AREA_HINT = "York";
 // Orders with these statuses are not shown (lower case)
 var EXCLUDE_STATUS = ["pending payment", "cancelled", "refunded", "failed", "trash", "draft"];
 // How often to re-read the sheet (minutes)
@@ -187,7 +191,7 @@ async function geocode(postcodes) {
 function pinIcon(o) {
   var total = o.over + o.under + o.other;
   var colour = (o.over && !o.under && !o.other) ? "#c62828" : (o.under && !o.over && !o.other) ? "#2e7d32" : "#ef6c00";
-  var svg = '<svg class="tree-icon' + (o._exact ? "" : " approx") + '" width="34" height="36" viewBox="0 0 34 36" xmlns="http://www.w3.org/2000/svg">' +
+  var svg = '<svg class="tree-icon' + (o._how === "exact" ? "" : o._how === "estimated" ? " est" : " approx") + '" width="34" height="36" viewBox="0 0 34 36" xmlns="http://www.w3.org/2000/svg">' +
     '<polygon points="15,15 27,29 3,29" fill="' + colour + '" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>' +
     '<polygon points="15,8 25,21 5,21" fill="' + colour + '" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>' +
     '<polygon points="15,2 23,13 7,13" fill="' + colour + '" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>' +
@@ -212,7 +216,7 @@ function popupHtml(o) {
     "<p>" + esc(o.addr) + (o.addr ? "<br>" : "") + esc(o.postcode) + "</p>" +
     (treeText(o) ? "<p>🎄 " + esc(treeText(o)) + "</p>" : "") +
     (o.note ? '<p class="note">“' + esc(o.note) + "”</p>" : "") +
-    (o._exact ? "" : '<p class="note">Approximate position (within the postcode area)</p>') +
+    (o._how === "exact" ? "" : o._how === "estimated" ? '<p class="note">Estimated position (between neighbouring houses)</p>' : '<p class="note">Approximate position (within the postcode area)</p>') +
     '<p><a href="https://www.google.com/maps/dir/?api=1&destination=' + dest + '" target="_blank" rel="noopener">Directions</a>' +
     " &middot; Order #" + esc(o.id) + "</p></div>";
 }
@@ -231,9 +235,18 @@ function loadFromScript() {
   });
 }
 
-/* ---- House-level positions (OpenStreetMap Nominatim), remembered in the browser ---- */
-var HOUSE_KEY = "houseCacheV1";
-function loadHouseCache() { try { return JSON.parse(localStorage.getItem(HOUSE_KEY) || "{}"); } catch (e) { return {}; } }
+/* ---- House-level positions: several lookups, remembered in the browser ---- */
+var HOUSE_KEY = "houseCacheV2";
+function loadHouseCache() {
+  try {
+    var c = JSON.parse(localStorage.getItem(HOUSE_KEY) || "null");
+    if (c) return c;
+    c = {};                                   // carry over good matches from the earlier version
+    var old = JSON.parse(localStorage.getItem("houseCacheV1") || "{}");
+    Object.keys(old).forEach(function (k) { if (Array.isArray(old[k])) c[k] = old[k]; });
+    return c;
+  } catch (e) { return {}; }
+}
 function saveHouseCache(c) { try { localStorage.setItem(HOUSE_KEY, JSON.stringify(c)); } catch (e) {} }
 var houseCache = loadHouseCache();
 var statsEl = document.getElementById("stats");
@@ -243,16 +256,28 @@ map.on("popupclose", function () { popupOpen = false; });
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 function showStatus() { statsEl.textContent = statusBase + refineNote; }
 
+function addrParts(o) { return String(o.addr || "").split(",").map(function (p) { return p.trim(); }).filter(Boolean); }
 // "28 White House Drive" out of things like "Squirrel Lodge, 28 White House Drive, York"
 function houseQuery(o) {
-  var parts = String(o.addr || "").split(",").map(function (p) { return p.trim(); }).filter(Boolean);
+  var parts = addrParts(o);
   for (var i = 0; i < parts.length; i++) {
     if (/^\d+[A-Za-z]?\s+[A-Za-z]/.test(parts[i])) return parts[i].replace(/\s+York$/i, "");
   }
   return "";
 }
-function houseKey(o) { var q = houseQuery(o); return q && o.postcode ? o.postcode + "|" + q.toLowerCase() : ""; }
+function searchText(o) {            // what we send to the lookup services
+  var q = houseQuery(o);
+  if (q) return q;
+  var t = addrParts(o).join(", ").replace(/,?\s*York\s*$/i, "");
+  return t.length >= 4 && !/^\d+$/.test(t) ? t : "";
+}
+function houseNo(o) { var m = houseQuery(o).match(/^\d+[A-Za-z]?/); return m ? m[0].toUpperCase() : ""; }
+function houseKey(o) { var t = searchText(o); return t && o.postcode ? o.postcode + "|" + t.toLowerCase() : ""; }
 function houseNumber(o) { var m = houseQuery(o).match(/^\d+/); return m ? parseInt(m[0], 10) : 9999; }
+function streetKey(o) {
+  var q = houseQuery(o);
+  return q && o.postcode ? o.postcode.split(" ")[0] + "|" + q.replace(/^\d+[A-Za-z]?\s+/, "").toLowerCase() : "";
+}
 function metres(a, b) {
   var R = 6371000, toR = Math.PI / 180;
   var dLat = (b[0] - a[0]) * toR, dLon = (b[1] - a[1]) * toR;
@@ -261,21 +286,58 @@ function metres(a, b) {
 }
 function offsetPos(p, dx, dy) { return [p[0] + dy / 111320, p[1] + dx / (111320 * Math.cos(p[0] * Math.PI / 180))]; }
 
+// Work out where a house probably is from other houses on the same street that we DO have exact positions for
+function estimateFromNeighbours(o, anchors) {
+  var n0 = houseNumber(o);
+  if (n0 === 9999) return null;
+  var sk = streetKey(o);
+  var same = anchors.filter(function (a) { return a !== o && streetKey(a) === sk && houseNumber(a) !== 9999 && houseNumber(a) !== n0; });
+  var side = same.filter(function (a) { return houseNumber(a) % 2 === n0 % 2; });
+  var set = side.length >= 2 ? side : same;
+  if (set.length < 2) return null;
+  var lower = null, higher = null;
+  set.forEach(function (a) {
+    var n = houseNumber(a);
+    if (n < n0 && (!lower || n > houseNumber(lower))) lower = a;
+    if (n > n0 && (!higher || n < houseNumber(higher))) higher = a;
+  });
+  var pos;
+  if (lower && higher) {
+    var t = (n0 - houseNumber(lower)) / (houseNumber(higher) - houseNumber(lower));
+    pos = [lower._pos[0] + t * (higher._pos[0] - lower._pos[0]), lower._pos[1] + t * (higher._pos[1] - lower._pos[1])];
+  } else {
+    var sorted = set.slice().sort(function (a, b) { return Math.abs(houseNumber(a) - n0) - Math.abs(houseNumber(b) - n0); });
+    var A = sorted[0], B = sorted[1], dn = houseNumber(A) - houseNumber(B);
+    if (!dn) return null;
+    var k = (n0 - houseNumber(A)) / dn;
+    pos = [A._pos[0] + k * (A._pos[0] - B._pos[0]), A._pos[1] + k * (A._pos[1] - B._pos[1])];
+    if (metres(pos, A._pos) > 150) return null;
+  }
+  var pc = current.coords[o.postcode];
+  return pc && metres(pos, pc) > 600 ? null : pos;
+}
+
 function render(fit) {
   cluster.clearLayers();
-  var unmapped = [], bounds = [], trees = 0, mapped = 0, exact = 0, groups = {};
+  var unmapped = [], bounds = [], trees = 0, mapped = 0, nExact = 0, nEst = 0, groups = {}, pending = [];
 
   current.orders.forEach(function (o) {
-    o._pos = null; o._exact = false;
+    o._pos = null; o._how = "postcode";
     var pc = o.postcode ? current.coords[o.postcode] : null;
-    if (!pc) { unmapped.push(o); return; }
+    if (!pc) { unmapped.push(o); o._how = ""; return; }
     o._pc = pc;
     var hk = houseKey(o), h = hk ? houseCache[hk] : null;
-    if (Array.isArray(h)) { o._pos = h; o._exact = true; }
-    else { (groups[o.postcode] = groups[o.postcode] || []).push(o); }
+    if (Array.isArray(h)) { o._pos = h; o._how = "exact"; } else pending.push(o);
+  });
+  var anchors = current.orders.filter(function (o) { return o._how === "exact"; });
+
+  pending.forEach(function (o) {
+    var est = estimateFromNeighbours(o, anchors);
+    if (est) { o._pos = est; o._how = "estimated"; }
+    else (groups[o.postcode] = groups[o.postcode] || []).push(o);
   });
 
-  // Orders we couldn't place exactly: spread them around the postcode centre in house-number order
+  // Anything left: spread around the postcode centre in house-number order
   Object.keys(groups).forEach(function (pc) {
     var g = groups[pc].sort(function (a, b) { return houseNumber(a) - houseNumber(b); });
     var n = g.length, r = Math.min(8 + n * 2, 40);
@@ -297,15 +359,16 @@ function render(fit) {
 
   current.orders.forEach(function (o) {
     if (!o._pos) return;
-    trees += o.over + o.under + o.other; mapped++; if (o._exact) exact++;
+    trees += o.over + o.under + o.other; mapped++;
+    if (o._how === "exact") nExact++; else if (o._how === "estimated") nEst++;
     cluster.addLayer(L.marker(o._pos, { icon: pinIcon(o), title: o.name }).bindPopup(popupHtml(o)));
     bounds.push(o._pos);
   });
 
   if (fit && bounds.length) map.fitBounds(bounds, { padding: [30, 30], maxZoom: 17 });
 
-  statusBase = mapped + " addresses on map (" + exact + " exact) · " + trees + " trees · updated " +
-    new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  statusBase = mapped + " on map (" + nExact + " exact, " + nEst + " estimated, " + (mapped - nExact - nEst) + " postcode only) · " +
+    trees + " trees · updated " + new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   showStatus();
 
   var box = document.getElementById("unmapped");
@@ -323,7 +386,55 @@ function render(fit) {
   setTimeout(function () { map.invalidateSize(); }, 50);
 }
 
-// Look up exact house positions one at a time (the free service allows 1 request per second).
+/* ---- The lookups, tried in turn until one finds the house ---- */
+async function getJSON(url) {
+  var res = await fetch(url);
+  if (!res.ok) throw new Error("lookup service returned " + res.status);
+  return res.json();
+}
+function nominatimUrl(q) {
+  return "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=3&addressdetails=1&countrycodes=gb&q=" + encodeURIComponent(q);
+}
+function pickNominatim(list, num, pc, maxM) {
+  for (var i = 0; i < list.length; i++) {
+    var r = list[i], a = r.address || {}, ok;
+    if (num) ok = String(a.house_number || "").toUpperCase() === num;
+    else ok = a.house_number || a.house_name || r.category === "building" || (r.category === "place" && r.type === "house");
+    if (!ok) continue;
+    var p = [parseFloat(r.lat), parseFloat(r.lon)];
+    if (metres(p, pc) <= maxM) return p;
+  }
+  return null;
+}
+function pickPhoton(data, num, pc, maxM) {
+  var f = (data && data.features) || [];
+  for (var i = 0; i < f.length; i++) {
+    var pr = f[i].properties || {}, ok;
+    if (num) ok = String(pr.housenumber || "").toUpperCase() === num;
+    else ok = pr.housenumber || pr.osm_key === "building";
+    if (!ok) continue;
+    var p = [f[i].geometry.coordinates[1], f[i].geometry.coordinates[0]];
+    if (metres(p, pc) <= maxM) return p;
+  }
+  return null;
+}
+async function lookupOne(o, pc) {
+  var text = searchText(o), num = houseNo(o), p;
+  // 1. OpenStreetMap search using street + postcode
+  p = pickNominatim(await getJSON(nominatimUrl(text + ", " + o.postcode)), num, pc, 350);
+  if (p) return p;
+  await sleep(1100);
+  // 2. OpenStreetMap search using street + town (in case the postcode is missing from the map data or mistyped)
+  p = pickNominatim(await getJSON(nominatimUrl(text + ", " + AREA_HINT + ", UK")), num, pc, 1200);
+  if (p) return p;
+  await sleep(1100);
+  // 3. Photon, a different search engine over the same map data, favouring results near the postcode
+  var url = "https://photon.komoot.io/api/?limit=5&lang=en&lat=" + pc[0] + "&lon=" + pc[1] + "&q=" + encodeURIComponent(text + " " + AREA_HINT);
+  p = pickPhoton(await getJSON(url), num, pc, 1200);
+  return p || 0;
+}
+
+// Look up exact house positions one at a time (the free services ask for no more than about 1 request per second).
 async function refine(id) {
   var todo = [], seenK = {};
   current.orders.forEach(function (o) {
@@ -335,26 +446,27 @@ async function refine(id) {
   for (var i = 0; i < todo.length; i++) {
     if (id !== runId) return;
     refineNote = " · finding exact positions " + (i + 1) + "/" + todo.length; showStatus();
-    var o = todo[i], hk = houseKey(o), pc = current.coords[o.postcode];
+    var o = todo[i];
     try {
-      var url = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&addressdetails=1&countrycodes=gb&q=" +
-        encodeURIComponent(houseQuery(o) + ", " + o.postcode);
-      var res = await fetch(url);
-      if (!res.ok) { paused = true; break; }
-      var data = await res.json(), pos = 0;
-      if (data.length && data[0].address && data[0].address.house_number) {
-        var p = [parseFloat(data[0].lat), parseFloat(data[0].lon)];
-        if (metres(p, pc) <= 350) pos = p;   // ignore matches that are nowhere near the postcode
-      }
-      houseCache[hk] = pos; saveHouseCache(houseCache); since++;
+      houseCache[houseKey(o)] = await lookupOne(o, current.coords[o.postcode]);
+      saveHouseCache(houseCache); since++;
     } catch (e) { paused = true; break; }
-    if (since >= 8) { since = 0; if (!popupOpen) render(false); }
+    if (since >= 6) { since = 0; if (!popupOpen) render(false); }
     await sleep(1100);
   }
   if (id !== runId) return;
-  refineNote = paused ? " · exact-position lookup paused, will retry on refresh" : "";
+  refineNote = paused ? " · lookups paused (service busy), press Retry addresses" : "";
   showStatus();
   if (!popupOpen) render(false);
+}
+
+function retryAddresses() {
+  Object.keys(houseCache).forEach(function (k) { if (!Array.isArray(houseCache[k])) delete houseCache[k]; });
+  saveHouseCache(houseCache);
+  var id = ++runId;
+  refineNote = " · retrying…";
+  render(false);
+  refine(id);
 }
 
 async function load() {
@@ -426,6 +538,7 @@ locateBtn.addEventListener("click", function () {
 });
 stopBtn.addEventListener("click", stopLocating);
 
+document.getElementById("retry").addEventListener("click", retryAddresses);
 document.getElementById("refresh").addEventListener("click", load);
 document.getElementById("unmapped").addEventListener("toggle", function () { map.invalidateSize(); });
 load();
