@@ -12,8 +12,26 @@
   body { display: flex; flex-direction: column; background: #fff; color: #222; }
   #bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 8px 12px; background: #1b5e20; color: #fff; font-size: 14px; }
   #bar strong { font-size: 16px; }
-  #stats { flex: 1; min-width: 160px; }
+  #stats { flex: 1; min-width: 120px; }
   #bar button { background: #fff; color: #1b5e20; border: 0; border-radius: 4px; padding: 6px 12px; font-size: 14px; cursor: pointer; }
+  #top { position: relative; z-index: 2000; }
+  #chip { background: #ffd54f !important; color: #222 !important; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #menu { position: absolute; right: 0; top: 100%; width: min(96vw, 420px); max-height: 78vh; overflow-y: auto; box-sizing: border-box;
+          background: #fff; color: #222; padding: 12px; border: 1px solid #bbb; border-radius: 0 0 8px 8px; box-shadow: 0 6px 18px rgba(0,0,0,.35); }
+  #menu[hidden] { display: none; }
+  #menu .lbl { font-weight: 600; font-size: 13px; }
+  #menu .row { display: flex; gap: 8px; margin: 4px 0; }
+  #menu input { flex: 1; min-width: 0; padding: 8px; font-size: 15px; border: 1px solid #999; border-radius: 4px; }
+  #menu button { background: #1b5e20; color: #fff; border: 0; border-radius: 4px; padding: 8px 12px; font-size: 14px; cursor: pointer; }
+  #menu .row button#clearQ { background: #e0e0e0; color: #222; }
+  #menu .small { font-size: 12px; color: #555; margin: 4px 0; }
+  #results { list-style: none; margin: 4px 0; padding: 0; max-height: 40vh; overflow-y: auto; }
+  #results li button { display: block; width: 100%; text-align: left; background: #fff; color: #222; border: 0; border-bottom: 1px solid #e5e5e5; border-radius: 0; padding: 8px 4px; }
+  #results li button:hover:not(:disabled) { background: #eef6ee; }
+  #results li button:disabled { color: #888; cursor: default; }
+  #results .sub { font-size: 12px; color: #555; }
+  #menu hr { border: 0; border-top: 1px solid #ddd; margin: 10px 0; }
+
   #map { flex: 1; min-height: 0; }
   #bar button[hidden] { display: none; }
   #legend { display: flex; gap: 14px; flex-wrap: wrap; padding: 6px 12px; font-size: 13px; background: #f3f3f3; border-top: 1px solid #ddd; }
@@ -32,13 +50,30 @@
 </style>
 </head>
 <body>
-<div id="bar">
-  <strong>🎄 Tree collections</strong>
-  <span id="stats">Loading…</span>
-  <button id="locate" type="button">📍 My location</button>
-  <button id="stopLocate" type="button" hidden>Stop</button>
-  <button id="retry" type="button">Retry addresses</button>
-  <button id="refresh" type="button">Refresh</button>
+<div id="top">
+  <div id="bar">
+    <strong>🎄 Tree collections</strong>
+    <span id="stats">Loading…</span>
+    <button id="chip" type="button" hidden></button>
+    <button id="locate" type="button">📍 My location</button>
+    <button id="stopLocate" type="button" hidden>Stop</button>
+    <button id="menuBtn" type="button" aria-expanded="false">☰ Menu</button>
+  </div>
+  <div id="menu" hidden>
+    <label for="q" class="lbl">Search</label>
+    <div class="row">
+      <input id="q" type="search" placeholder="Name, address, postcode, order no., notes, tree size…" autocomplete="off">
+      <button id="clearQ" type="button">Clear</button>
+    </div>
+    <div id="resultInfo" class="small"></div>
+    <ul id="results"></ul>
+    <hr>
+    <div class="row">
+      <button id="refresh" type="button">Refresh data</button>
+      <button id="retry" type="button">Retry addresses</button>
+    </div>
+    <div id="menuDetail" class="small"></div>
+  </div>
 </div>
 <div id="map"></div>
 <div id="legend">
@@ -319,7 +354,7 @@ function estimateFromNeighbours(o, anchors) {
 
 function render(fit) {
   cluster.clearLayers();
-  var unmapped = [], bounds = [], trees = 0, mapped = 0, nExact = 0, nEst = 0, groups = {}, pending = [];
+  var unmapped = [], bounds = [], trees = 0, mapped = 0, nExact = 0, nEst = 0, groups = {}, pending = [], shown = 0;
 
   current.orders.forEach(function (o) {
     o._pos = null; o._how = "postcode";
@@ -361,14 +396,18 @@ function render(fit) {
     if (!o._pos) return;
     trees += o.over + o.under + o.other; mapped++;
     if (o._how === "exact") nExact++; else if (o._how === "estimated") nEst++;
-    cluster.addLayer(L.marker(o._pos, { icon: pinIcon(o), title: o.name }).bindPopup(popupHtml(o)));
-    bounds.push(o._pos);
+    if (!matchesFilter(o)) { o._marker = null; return; }
+    o._marker = L.marker(o._pos, { icon: pinIcon(o), title: o.name }).bindPopup(popupHtml(o));
+    cluster.addLayer(o._marker);
+    bounds.push(o._pos); shown++;
   });
 
   if (fit && bounds.length) map.fitBounds(bounds, { padding: [30, 30], maxZoom: 17 });
 
-  statusBase = mapped + " on map (" + nExact + " exact, " + nEst + " estimated, " + (mapped - nExact - nEst) + " postcode only) · " +
-    trees + " trees · updated " + new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  var q = searchQuery();
+  statusBase = mapped + " on map · " + trees + " trees" + (q ? " · showing " + shown : "");
+  document.getElementById("menuDetail").textContent = nExact + " exact, " + nEst + " estimated, " + (mapped - nExact - nEst) +
+    " postcode only · updated " + new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   showStatus();
 
   var box = document.getElementById("unmapped");
@@ -384,6 +423,7 @@ function render(fit) {
     box.hidden = true;
   }
   setTimeout(function () { map.invalidateSize(); }, 50);
+  updateResults();
 }
 
 /* ---- The lookups, tried in turn until one finds the house ---- */
@@ -499,6 +539,61 @@ async function load() {
     statsEl.textContent = "Problem " + (step ? "while " + step : "loading data") + ": " + err.message;
   }
 }
+
+/* ---- Search and menu ---- */
+var qEl = document.getElementById("q"), menuEl = document.getElementById("menu"), menuBtn = document.getElementById("menuBtn"), chipEl = document.getElementById("chip");
+function searchQuery() { return qEl.value.trim().toLowerCase(); }
+function searchBlob(o) {
+  return [o.id, o.status, o.name, o.addr, o.postcode, (o.postcode || "").replace(/\s/g, ""), o.note, treeText(o),
+    o.over ? "over 6ft" : "", o.under ? "under 6ft" : "", o._how === "exact" ? "exact" : o._how === "estimated" ? "estimated" : o._how === "postcode" ? "approximate" : "not on map"
+  ].join(" ").toLowerCase();
+}
+function matchesFilter(o) {
+  var q = searchQuery();
+  if (!q) return true;
+  var blob = searchBlob(o);
+  return q.split(/\s+/).every(function (t) { return blob.indexOf(t) > -1; });
+}
+function updateResults() {
+  var q = searchQuery(), list = document.getElementById("results"), info = document.getElementById("resultInfo");
+  chipEl.hidden = !q;
+  chipEl.textContent = q ? "Search: " + qEl.value.trim() + " ✕" : "";
+  if (!q) { list.innerHTML = ""; info.textContent = ""; return; }
+  var hits = current.orders.filter(matchesFilter);
+  info.textContent = hits.length + " match" + (hits.length === 1 ? "" : "es") + (hits.length > 60 ? " (showing first 60)" : "") +
+    ". Pins that don't match are hidden on the map.";
+  list.innerHTML = "";
+  hits.slice(0, 60).forEach(function (o) {
+    var li = document.createElement("li"), b = document.createElement("button");
+    b.type = "button";
+    b.innerHTML = "<strong>" + esc(o.name || "Unknown name") + "</strong> <span class='sub'>#" + esc(o.id) + "</span><br><span class='sub'>" +
+      esc([o.addr, o.postcode].filter(Boolean).join(", ")) + (treeText(o) ? " · " + esc(treeText(o)) : "") +
+      (o._pos ? "" : " · not on map (no usable postcode)") + "</span>";
+    if (!o._pos) b.disabled = true;
+    b.addEventListener("click", function () { showOrder(o); });
+    li.appendChild(b); list.appendChild(li);
+  });
+}
+function showOrder(o) {
+  if (!o._marker) return;
+  setMenu(false);
+  cluster.zoomToShowLayer(o._marker, function () { map.setView(o._pos, Math.max(map.getZoom(), 17)); o._marker.openPopup(); });
+}
+function setMenu(open) {
+  menuEl.hidden = !open;
+  menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  menuBtn.textContent = open ? "✕ Close" : "☰ Menu";
+  if (open) { updateResults(); qEl.focus(); }
+}
+function applySearch() { render(true); }
+menuBtn.addEventListener("click", function () { setMenu(menuEl.hidden); });
+qEl.addEventListener("input", applySearch);
+qEl.addEventListener("keydown", function (e) {
+  if (e.key === "Enter") { var hit = current.orders.filter(matchesFilter).filter(function (o) { return o._marker; })[0]; if (hit) showOrder(hit); }
+});
+document.getElementById("clearQ").addEventListener("click", function () { qEl.value = ""; applySearch(); qEl.focus(); });
+chipEl.addEventListener("click", function () { qEl.value = ""; applySearch(); });
+document.addEventListener("keydown", function (e) { if (e.key === "Escape" && !menuEl.hidden) setMenu(false); });
 
 /* ---- Live location ---- */
 var watchId = null, meDot = null, meCircle = null, centreNext = false;
