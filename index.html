@@ -271,16 +271,10 @@ function loadFromScript() {
 }
 
 /* ---- House-level positions: several lookups, remembered in the browser ---- */
-var HOUSE_KEY = "houseCacheV2";
+var HOUSE_KEY = "houseCacheV3";   // V3: matches are now checked against the street name and postcode
 function loadHouseCache() {
-  try {
-    var c = JSON.parse(localStorage.getItem(HOUSE_KEY) || "null");
-    if (c) return c;
-    c = {};                                   // carry over good matches from the earlier version
-    var old = JSON.parse(localStorage.getItem("houseCacheV1") || "{}");
-    Object.keys(old).forEach(function (k) { if (Array.isArray(old[k])) c[k] = old[k]; });
-    return c;
-  } catch (e) { return {}; }
+  try { localStorage.removeItem("houseCacheV1"); localStorage.removeItem("houseCacheV2"); } catch (e) {}
+  try { return JSON.parse(localStorage.getItem(HOUSE_KEY) || "{}") || {}; } catch (e) { return {}; }
 }
 function saveHouseCache(c) { try { localStorage.setItem(HOUSE_KEY, JSON.stringify(c)); } catch (e) {} }
 var houseCache = loadHouseCache();
@@ -349,7 +343,7 @@ function estimateFromNeighbours(o, anchors) {
     if (metres(pos, A._pos) > 150) return null;
   }
   var pc = current.coords[o.postcode];
-  return pc && metres(pos, pc) > 600 ? null : pos;
+  return pc && metres(pos, pc) > 300 ? null : pos;
 }
 
 function render(fit) {
@@ -435,42 +429,67 @@ async function getJSON(url) {
 function nominatimUrl(q) {
   return "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=3&addressdetails=1&countrycodes=gb&q=" + encodeURIComponent(q);
 }
-function pickNominatim(list, num, pc, maxM) {
+var STREET_WORDS = { avenue: "ave", ave: "ave", road: "rd", rd: "rd", street: "st", st: "st", drive: "dr", dr: "dr", lane: "ln", ln: "ln",
+  close: "cl", cl: "cl", crescent: "cres", cres: "cres", cresent: "cres", grove: "gr", gr: "gr", gardens: "gdns", gdns: "gdns",
+  court: "ct", ct: "ct", place: "pl", pl: "pl", terrace: "ter", ter: "ter", square: "sq", sq: "sq" };
+function normStreet(s) {
+  return String(s || "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").split(/\s+/).filter(Boolean)
+    .map(function (w) { return STREET_WORDS[w] || w; }).join(" ");
+}
+function streetMatches(a, b) {
+  a = normStreet(a); b = normStreet(b);
+  return !!a && !!b && (a === b || a.indexOf(b) > -1 || b.indexOf(a) > -1);
+}
+function ourStreet(o) { return houseQuery(o).replace(/^\d+[A-Za-z]?\s+/, ""); }
+// If the result carries a postcode it must be in the same postcode sector as ours (e.g. YO24 1xx)
+function samePostcodeArea(theirs, ours) {
+  var t = String(theirs || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (t.length < 5) return true;
+  var u = String(ours || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return t.slice(0, -2) === u.slice(0, -2);
+}
+function pickNominatim(list, o, pc, maxM) {
+  var num = houseNo(o), st = ourStreet(o);
   for (var i = 0; i < list.length; i++) {
     var r = list[i], a = r.address || {}, ok;
     if (num) ok = String(a.house_number || "").toUpperCase() === num;
     else ok = a.house_number || a.house_name || r.category === "building" || (r.category === "place" && r.type === "house");
     if (!ok) continue;
+    if (st && !streetMatches(st, a.road || a.pedestrian || a.footway || a.path || "")) continue;   // wrong street
+    if (!samePostcodeArea(a.postcode, o.postcode)) continue;                                         // wrong postcode area
     var p = [parseFloat(r.lat), parseFloat(r.lon)];
     if (metres(p, pc) <= maxM) return p;
   }
   return null;
 }
-function pickPhoton(data, num, pc, maxM) {
-  var f = (data && data.features) || [];
+function pickPhoton(data, o, pc, maxM) {
+  var num = houseNo(o), st = ourStreet(o), f = (data && data.features) || [];
   for (var i = 0; i < f.length; i++) {
     var pr = f[i].properties || {}, ok;
     if (num) ok = String(pr.housenumber || "").toUpperCase() === num;
     else ok = pr.housenumber || pr.osm_key === "building";
     if (!ok) continue;
+    if (st && !streetMatches(st, pr.street || "")) continue;
+    if (!samePostcodeArea(pr.postcode, o.postcode)) continue;
     var p = [f[i].geometry.coordinates[1], f[i].geometry.coordinates[0]];
     if (metres(p, pc) <= maxM) return p;
   }
   return null;
 }
 async function lookupOne(o, pc) {
-  var text = searchText(o), num = houseNo(o), p;
+  var text = searchText(o), p;
+  // Postcodes are trusted, so every result must be on the right street AND close to the postcode.
   // 1. OpenStreetMap search using street + postcode
-  p = pickNominatim(await getJSON(nominatimUrl(text + ", " + o.postcode)), num, pc, 350);
+  p = pickNominatim(await getJSON(nominatimUrl(text + ", " + o.postcode)), o, pc, 250);
   if (p) return p;
   await sleep(1100);
-  // 2. OpenStreetMap search using street + town (in case the postcode is missing from the map data or mistyped)
-  p = pickNominatim(await getJSON(nominatimUrl(text + ", " + AREA_HINT + ", UK")), num, pc, 1200);
+  // 2. OpenStreetMap search using street + town
+  p = pickNominatim(await getJSON(nominatimUrl(text + ", " + AREA_HINT + ", UK")), o, pc, 400);
   if (p) return p;
   await sleep(1100);
   // 3. Photon, a different search engine over the same map data, favouring results near the postcode
   var url = "https://photon.komoot.io/api/?limit=5&lang=en&lat=" + pc[0] + "&lon=" + pc[1] + "&q=" + encodeURIComponent(text + " " + AREA_HINT);
-  p = pickPhoton(await getJSON(url), num, pc, 1200);
+  p = pickPhoton(await getJSON(url), o, pc, 400);
   return p || 0;
 }
 
